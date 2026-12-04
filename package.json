@@ -10,6 +10,9 @@
     "Other"
   ],
   "activationEvents": [],
+  "extensionKind": [
+    "ui"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
