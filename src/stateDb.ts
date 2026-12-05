@@ -144,10 +144,8 @@ export function writeIdentifierList(db: DatabaseSync, key: string, list: unknown
 	}
 }
 
-// Writes the full state to this workspace's state.vscdb: every installed extension goes into
-// extensionsIdentifiers/enabled or extensionsIdentifiers/disabled (never both), in table order.
-// Entries for extensions that are not installed are kept in whichever list they were in.
-export function writeWorkspaceEnablement(dbPath: string, extensions: DesiredState[]): void {
+// Opens a state.vscdb for writing and runs `change` in one transaction (rolled back if it throws).
+function withWriteTransaction<T>(dbPath: string, change: (db: DatabaseSync) => T): T {
 	if (!fs.existsSync(dbPath)) {
 		throw new Error(`${dbPath} does not exist`);
 	}
@@ -157,31 +155,9 @@ export function writeWorkspaceEnablement(dbPath: string, extensions: DesiredStat
 		db.exec('PRAGMA busy_timeout = 5000');
 		db.exec('BEGIN IMMEDIATE');
 		try {
-			const read = (key: string) => {
-				const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
-				if (!row) {
-					return undefined;
-				}
-				return row.value instanceof Uint8Array ? Buffer.from(row.value).toString('utf8') : String(row.value);
-			};
-			// Parsed even though they are rebuilt, so a malformed value aborts instead of being lost.
-			const oldEnabled = parseIdentifierList(ENABLED_KEY, read(ENABLED_KEY));
-			const oldDisabled = parseIdentifierList(DISABLED_KEY, read(DISABLED_KEY));
-			const notInstalled = (entry: unknown) => !extensions.some(ext => isSameExtension(entry, ext));
-
-			const enabled: unknown[] = [];
-			const disabled: unknown[] = [];
-			for (const ext of extensions) {
-				// VS Code stores lower-case IDs; a missing UUID is left out, as JSON.stringify does there.
-				const entry = ext.uuid ? { id: ext.id.toLowerCase(), uuid: ext.uuid } : { id: ext.id.toLowerCase() };
-				(ext.enabled ? enabled : disabled).push(entry);
-			}
-			enabled.push(...oldEnabled.filter(notInstalled));
-			disabled.push(...oldDisabled.filter(notInstalled));
-
-			writeIdentifierList(db, ENABLED_KEY, enabled);
-			writeIdentifierList(db, DISABLED_KEY, disabled);
+			const result = change(db);
 			db.exec('COMMIT');
+			return result;
 		} catch (err) {
 			db.exec('ROLLBACK');
 			throw err;
@@ -189,4 +165,56 @@ export function writeWorkspaceEnablement(dbPath: string, extensions: DesiredStat
 	} finally {
 		db.close();
 	}
+}
+
+function readValue(db: DatabaseSync, key: string): string | undefined {
+	const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
+	if (!row) {
+		return undefined;
+	}
+	return row.value instanceof Uint8Array ? Buffer.from(row.value).toString('utf8') : String(row.value);
+}
+
+// Writes the full state to this workspace's state.vscdb: every given extension goes into
+// extensionsIdentifiers/enabled or extensionsIdentifiers/disabled (never both), in the given order.
+// Entries for other extensions are kept in whichever list they were in.
+export function writeWorkspaceEnablement(dbPath: string, extensions: DesiredState[]): void {
+	withWriteTransaction(dbPath, db => {
+		// Parsed even though they are rebuilt, so a malformed value aborts instead of being lost.
+		const oldEnabled = parseIdentifierList(ENABLED_KEY, readValue(db, ENABLED_KEY));
+		const oldDisabled = parseIdentifierList(DISABLED_KEY, readValue(db, DISABLED_KEY));
+		const notGiven = (entry: unknown) => !extensions.some(ext => isSameExtension(entry, ext));
+
+		const enabled: unknown[] = [];
+		const disabled: unknown[] = [];
+		for (const ext of extensions) {
+			// VS Code stores lower-case IDs; a missing UUID is left out, as JSON.stringify does there.
+			const entry = ext.uuid ? { id: ext.id.toLowerCase(), uuid: ext.uuid } : { id: ext.id.toLowerCase() };
+			(ext.enabled ? enabled : disabled).push(entry);
+		}
+		enabled.push(...oldEnabled.filter(notGiven));
+		disabled.push(...oldDisabled.filter(notGiven));
+
+		writeIdentifierList(db, ENABLED_KEY, enabled);
+		writeIdentifierList(db, DISABLED_KEY, disabled);
+	});
+}
+
+// Removes this workspace's enabled/disabled lists, so every extension follows its global state
+// (what VS Code stores when no workspace-level choice was ever made).
+export function clearWorkspaceEnablement(dbPath: string): void {
+	withWriteTransaction(dbPath, db => {
+		writeIdentifierList(db, ENABLED_KEY, []);
+		writeIdentifierList(db, DISABLED_KEY, []);
+	});
+}
+
+// The extension IDs (lower case) in this workspace's enabled and disabled lists. Read-only.
+export function readWorkspaceLists(dbPath: string): { enabled: Set<string>; disabled: Set<string> } {
+	const rows = readStateDb(dbPath, EXTENSION_STATE_KEYS);
+	const ids = (key: string) => {
+		const row = rows.find(r => r.key === key);
+		return new Set((row ? parseEntries(row.value) : []).map(e => e.id.toLowerCase()).filter(Boolean));
+	};
+	return { enabled: ids(ENABLED_KEY), disabled: ids(DISABLED_KEY) };
 }

@@ -107,7 +107,8 @@ input::placeholder { color: var(--vscode-input-placeholderForeground); }
 
 .template-grid {
 	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+	/* Wide enough for "Apply to this workspace" and "Apply to…" side by side. */
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
 	gap: var(--gap);
 }
 
@@ -120,7 +121,7 @@ input::placeholder { color: var(--vscode-input-placeholderForeground); }
 	border-radius: var(--radius);
 	background: var(--card-bg);
 }
-.template-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.template-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .icon-strip { display: flex; align-items: center; gap: 4px; min-height: 24px; flex-wrap: wrap; }
 .strip-icon { width: 24px; height: 24px; border-radius: 4px; object-fit: contain; }
@@ -136,6 +137,99 @@ input::placeholder { color: var(--vscode-input-placeholderForeground); }
 .strip-more { font-size: 0.9em; color: var(--vscode-descriptionForeground); margin-left: 2px; }
 
 .card-actions { display: flex; gap: 8px; margin-top: auto; padding-top: 4px; }
+
+.template-card-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.card-tools { display: flex; gap: 12px; flex: none; }
+button.link.danger:hover:not(:disabled) { color: var(--vscode-errorForeground); }
+.card-apply { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 4px; }
+
+/* ---- Restart banner ---- */
+
+.banner.restart {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--gap);
+	flex-wrap: wrap;
+	border-color: var(--vscode-editorWarning-foreground);
+	background: var(--vscode-inputValidation-warningBackground, transparent);
+}
+.banner.restart p { margin-top: 2px; }
+
+/* ---- Applied Templates / All Workspaces ---- */
+
+.section { margin-top: 32px; }
+.section-header { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; margin-bottom: var(--gap); }
+.section-header h2 { font-size: 1.25em; }
+.count { color: var(--vscode-descriptionForeground); font-weight: normal; }
+.empty-row {
+	padding: 16px;
+	border: 1px dashed var(--card-border);
+	border-radius: var(--radius);
+}
+
+.ws-list {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--card-border);
+	border-radius: var(--radius);
+	overflow: hidden;
+}
+.ws-list > .empty-row { border: none; }
+.ws-row {
+	display: grid;
+	grid-template-columns: minmax(200px, 2fr) minmax(140px, 1.2fr) minmax(140px, 1.2fr) auto;
+	align-items: center;
+	gap: 8px 16px;
+	padding: 10px 14px;
+	background: var(--card-bg);
+}
+.ws-row + .ws-row { border-top: 1px solid var(--card-border); }
+.ws-row:hover { background: var(--card-hover); }
+/* The workspace open in this window. */
+.ws-row.current {
+	background: var(--vscode-list-inactiveSelectionBackground, var(--card-hover));
+	box-shadow: inset 3px 0 0 var(--vscode-focusBorder);
+}
+
+.ws-title { min-width: 0; }
+.ws-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ws-name { font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ws-path {
+	font-family: var(--vscode-editor-font-family);
+	font-size: 0.85em;
+	color: var(--vscode-descriptionForeground);
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	direction: rtl;          /* ellipsis at the start, so the folder name stays visible */
+	text-align: left;
+}
+.ws-template { min-width: 0; overflow-wrap: anywhere; }
+.ws-status { display: flex; flex-wrap: wrap; gap: 4px; }
+.ws-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+
+.tag.current-tag { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+.tag.subtle { color: var(--vscode-descriptionForeground); background: transparent; border: 1px solid var(--card-border); font-weight: normal; }
+
+.pill {
+	display: inline-block;
+	padding: 1px 8px;
+	border-radius: 10px;
+	font-size: 0.85em;
+	white-space: nowrap;
+	border: 1px solid currentColor;
+}
+.pill.ok { color: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); }
+.pill.warning { color: var(--vscode-editorWarning-foreground); }
+.pill.info { color: var(--vscode-textLink-foreground); }
+.pill.error { color: var(--vscode-errorForeground); }
+.pill.muted { color: var(--vscode-descriptionForeground); }
+
+@media (max-width: 760px) {
+	.ws-row { grid-template-columns: 1fr; }
+	.ws-actions { justify-content: flex-start; }
+}
 
 /* ---- Editor view ---- */
 

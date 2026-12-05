@@ -1,7 +1,10 @@
 // Runs inside the "Extension Templates" webview. Talks to src/templates/templatesPanel.ts
 // through the messages in src/shared/protocol.ts. Builds DOM nodes directly (no innerHTML with
 // data), so extension names and template names never need escaping.
-import type { EditorOpenRequest, ExtensionInfo, ExtensionTemplate, HostMessage, TemplateExtension, WebviewMessage } from '../../shared/protocol';
+import type {
+	ApplicationInfo, ApplicationStatus, EditorOpenRequest, ExtensionInfo, ExtensionTemplate, HostMessage, TemplateExtension, WebviewMessage,
+	WorkspaceInfo, WorkspacesData,
+} from '../../shared/protocol';
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
 const vscode = acquireVsCodeApi();
@@ -41,6 +44,11 @@ let loadError: string | undefined;
 let storeError: string | undefined;
 let initialized = false;
 let draft: Draft | undefined;
+let workspaces: WorkspaceInfo[] = [];
+let applications: ApplicationInfo[] = [];
+let restartPending = 0;
+let workspacesError: string | undefined;
+let workspaceSearch = '';
 
 const app = document.getElementById('app')!;
 
@@ -97,6 +105,26 @@ function formatDate(iso: string): string {
 	return isNaN(date.getTime()) ? '' : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+function relativeDay(ms: number): string {
+	const days = Math.round((startOfDay(Date.now()) - startOfDay(ms)) / 86_400_000);
+	if (days <= 0) {
+		return 'today';
+	}
+	if (days === 1) {
+		return 'yesterday';
+	}
+	if (days < 30) {
+		return `${days} days ago`;
+	}
+	return new Date(ms).toLocaleDateString(undefined, { dateStyle: 'medium' });
+}
+
+function startOfDay(ms: number): number {
+	const date = new Date(ms);
+	date.setHours(0, 0, 0, 0);
+	return date.getTime();
+}
+
 function sameName(a: string, b: string): boolean {
 	return a.trim().localeCompare(b.trim(), undefined, { sensitivity: 'accent' }) === 0;
 }
@@ -125,12 +153,135 @@ function renderList(): void {
 		body = h('div', { className: 'template-grid' }, ...templates.map(t => renderTemplateCard(t, byId)));
 	}
 
+	// Re-rendering replaces the search box; put the cursor back if it was there.
+	const searchHadFocus = document.activeElement?.id === 'workspace-search';
+
 	app.replaceChildren(...nodes([
 		header,
+		restartPending > 0 && renderRestartBanner(),
 		loadError && banner('error', `Could not load installed extensions: ${loadError}`),
 		storeError && banner('error', storeError),
 		body,
+		renderAppliedSection(),
+		renderWorkspacesSection(),
 	]));
+
+	if (searchHadFocus) {
+		const search = document.querySelector<HTMLInputElement>('#workspace-search');
+		search?.focus();
+		search?.setSelectionRange(search.value.length, search.value.length);
+	}
+}
+
+function renderRestartBanner(): HTMLElement {
+	return h('div', { className: 'banner restart', role: 'status' },
+		h('div', {},
+			h('strong', {}, `${plural(restartPending, 'workspace')} changed. Restart needed.`),
+			h('p', {}, 'VS Code reads workspace settings only when it starts. Quit VS Code (all windows) and start it again for the change to take effect.')),
+		h('button', { className: 'primary', on: { click: () => send({ type: 'quitVsCode' }) } }, 'Quit VS Code'));
+}
+
+const STATUS_TEXT: Record<ApplicationStatus, { label: string; kind: string; tip: string }> = {
+	restartPending: { label: 'Restart needed', kind: 'warning', tip: 'Applied in this session. Quit VS Code (all windows) and start it again for it to take effect.' },
+	templateUpdated: { label: 'Template updated since', kind: 'info', tip: 'The template was edited after it was applied. Re-apply to use the latest version.' },
+	templateDeleted: { label: 'Template deleted', kind: 'error', tip: 'The template no longer exists. The workspace keeps the settings that were applied.' },
+	changedOutside: { label: 'Changed since applied', kind: 'warning', tip: 'Extensions were enabled or disabled for this workspace after the template was applied (for example in the Extensions view).' },
+};
+
+function pill(text: string, kind: string, title?: string): HTMLElement {
+	return h('span', { className: `pill ${kind}`, title }, text);
+}
+
+function workspaceTitle(workspace: WorkspaceInfo): HTMLElement {
+	return h('div', { className: 'ws-title' },
+		h('div', { className: 'ws-name-row' },
+			h('span', { className: 'ws-name', title: workspace.label }, workspace.label),
+			workspace.isCurrent && h('span', { className: 'tag current-tag' }, 'This window'),
+			workspace.kind === 'workspace' && h('span', { className: 'tag subtle' }, 'Workspace file')),
+		// <bdi dir="ltr"> keeps the path's own order inside the right-to-left box that puts "…" at the start.
+		h('div', { className: 'ws-path', title: workspace.path }, h('bdi', { dir: 'ltr' }, workspace.path)));
+}
+
+function renderAppliedSection(): HTMLElement {
+	const byId = new Map(workspaces.map(w => [w.storageId, w]));
+	const rows = applications
+		.map(a => ({ application: a, workspace: byId.get(a.storageId) }))
+		.filter((r): r is { application: ApplicationInfo; workspace: WorkspaceInfo } => !!r.workspace)
+		.sort((a, b) => Number(b.workspace.isCurrent) - Number(a.workspace.isCurrent) || b.application.appliedAt.localeCompare(a.application.appliedAt));
+
+	return h('section', { className: 'section' },
+		h('div', { className: 'section-header' },
+			h('h2', {}, 'Applied Templates', h('span', { className: 'count' }, ` (${rows.length})`)),
+			h('p', { className: 'muted' }, 'Workspaces managed by this extension.')),
+		rows.length === 0
+			? h('p', { className: 'muted empty-row' }, 'No templates applied yet. Use "Apply to…" on a template, or "Apply template…" on a workspace below.')
+			: h('div', { className: 'ws-list' }, ...rows.map(({ application, workspace }) => {
+				const deleted = application.statuses.includes('templateDeleted');
+				return h('div', { className: `ws-row${workspace.isCurrent ? ' current' : ''}` },
+					workspaceTitle(workspace),
+					h('div', { className: 'ws-template' },
+						h('div', {}, h('span', { className: 'muted' }, 'Template: '), h('strong', {}, application.templateName)),
+						h('div', { className: 'muted small' }, `Applied ${formatDate(application.appliedAt)}`)),
+					h('div', { className: 'ws-status' },
+						...(application.statuses.length
+							? application.statuses.map(st => pill(STATUS_TEXT[st].label, STATUS_TEXT[st].kind, STATUS_TEXT[st].tip))
+							: [pill('Up to date', 'ok', 'The workspace has the settings this template wrote.')])),
+					h('div', { className: 'ws-actions' },
+						h('button', {
+							disabled: deleted, title: deleted ? 'The template no longer exists' : 'Write the template again',
+							on: { click: () => send({ type: 'reapply', storageId: workspace.storageId }) },
+						}, 'Re-apply'),
+						h('button', { on: { click: () => send({ type: 'pickTemplateFor', storageId: workspace.storageId }) } }, 'Change template…'),
+						h('button', { className: 'danger', on: { click: () => send({ type: 'removeApplication', storageId: workspace.storageId }) } }, 'Remove')));
+			})));
+}
+
+function renderWorkspacesSection(): HTMLElement {
+	const managed = new Map(applications.map(a => [a.storageId, a]));
+	const list = h('div', { className: 'ws-list' });
+	const count = h('span', { className: 'count' });
+
+	const renderRows = () => {
+		const query = workspaceSearch.trim().toLowerCase();
+		const shown = workspaces.filter(w => !query || w.label.toLowerCase().includes(query) || w.path.toLowerCase().includes(query));
+		count.textContent = ` (${query ? `${shown.length} of ` : ''}${workspaces.length})`;
+		list.replaceChildren(...(shown.length ? shown.map(workspace => {
+			const application = managed.get(workspace.storageId);
+			return h('div', { className: `ws-row${workspace.isCurrent ? ' current' : ''}` },
+				workspaceTitle(workspace),
+				h('div', { className: 'ws-meta muted small' }, `Last used ${relativeDay(workspace.lastUsed)}`),
+				h('div', { className: 'ws-status' },
+					application
+						? pill(`Managed: ${application.templateName}`, 'ok', `Template applied ${formatDate(application.appliedAt)}`)
+						: pill('Unmanaged', 'muted', 'No template applied by this extension')),
+				h('div', { className: 'ws-actions' },
+					h('button', {
+						className: workspace.isCurrent ? 'primary' : '',
+						disabled: templates.length === 0, title: templates.length === 0 ? 'Create a template first' : undefined,
+						on: { click: () => send({ type: 'pickTemplateFor', storageId: workspace.storageId }) },
+					}, 'Apply template…')));
+		}) : [h('p', { className: 'muted empty-row' }, workspaces.length ? 'No workspaces match.' : 'No workspaces found.')]));
+	};
+	renderRows();
+
+	const search = h('input', {
+		id: 'workspace-search', type: 'search', className: 'search', placeholder: 'Search workspaces by name or path',
+		'aria-label': 'Search workspaces', value: workspaceSearch,
+		on: {
+			input: event => {
+				workspaceSearch = (event.target as HTMLInputElement).value;
+				renderRows();
+			},
+		},
+	});
+
+	return h('section', { className: 'section' },
+		h('div', { className: 'section-header' },
+			h('h2', {}, 'All Workspaces', count),
+			h('p', { className: 'muted' }, 'Folders and workspace files VS Code has opened that still exist. The current window\'s workspace is first.')),
+		workspacesError && banner('error', `Could not list workspaces: ${workspacesError}`),
+		h('div', { className: 'toolbar' }, search),
+		list);
 }
 
 function renderTemplateCard(template: ExtensionTemplate, byId: Map<string, ExtensionInfo>): HTMLElement {
@@ -139,9 +290,15 @@ function renderTemplateCard(template: ExtensionTemplate, byId: Map<string, Exten
 	const preview = enabled.slice(0, 8);
 	const more = enabled.length - preview.length;
 	const updated = formatDate(template.updatedAt);
+	const appliedCount = applications.filter(a => a.templateId === template.id).length;
+	const current = workspaces.find(w => w.isCurrent);
 
 	return h('article', { className: 'template-card' },
-		h('h2', { className: 'template-name', title: template.name }, template.name),
+		h('div', { className: 'template-card-header' },
+			h('h2', { className: 'template-name', title: template.name }, template.name),
+			h('div', { className: 'card-tools' },
+				h('button', { className: 'link', on: { click: () => send({ type: 'edit', templateId: template.id }) } }, 'Edit'),
+				h('button', { className: 'link danger', on: { click: () => send({ type: 'delete', templateId: template.id }) } }, 'Delete'))),
 		h('p', { className: 'muted' }, `${enabled.length} enabled · ${disabledCount} disabled`),
 		h('div', { className: 'icon-strip', 'aria-hidden': 'true' },
 			...preview.map(e => {
@@ -151,11 +308,18 @@ function renderTemplateCard(template: ExtensionTemplate, byId: Map<string, Exten
 				return icon;
 			}),
 			more > 0 && h('span', { className: 'strip-more' }, `+${more}`)),
-		updated && h('p', { className: 'muted small' }, `Updated ${updated}`),
-		// Phase 2 adds "Apply to workspace" to these actions.
-		h('div', { className: 'card-actions' },
-			h('button', { on: { click: () => send({ type: 'edit', templateId: template.id }) } }, 'Edit'),
-			h('button', { className: 'danger', on: { click: () => send({ type: 'delete', templateId: template.id }) } }, 'Delete')));
+		h('p', { className: 'muted small' }, nodes([
+			updated && `Updated ${updated}`,
+			updated && ' · ',
+			appliedCount ? `Applied to ${plural(appliedCount, 'workspace')}` : 'Not applied yet',
+		]).join('')),
+		h('div', { className: 'card-apply' },
+			h('button', {
+				className: 'primary', disabled: !current,
+				title: current ? `Apply to "${current.label}" (this window)` : 'No folder or workspace is open in this window',
+				on: { click: () => send({ type: 'applyToCurrent', templateId: template.id }) },
+			}, 'Apply to this workspace'),
+			h('button', { title: 'Choose a workspace', on: { click: () => send({ type: 'applyToPicked', templateId: template.id }) } }, 'Apply to…')));
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +620,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
 	const message = event.data;
 	switch (message.type) {
 		case 'init':
+			setWorkspacesData(message);
 			profileName = message.profileName;
 			extensions = message.extensions;
 			templates = message.templates;
@@ -473,6 +638,12 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
 			if (draft) {
 				updateEditorStatus();
 			} else {
+				renderList();
+			}
+			break;
+		case 'workspaces':
+			setWorkspacesData(message);
+			if (!draft) {
 				renderList();
 			}
 			break;
@@ -494,5 +665,12 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
 			break;
 	}
 });
+
+function setWorkspacesData(data: WorkspacesData): void {
+	workspaces = data.workspaces;
+	applications = data.applications;
+	restartPending = data.restartPending;
+	workspacesError = data.workspacesError;
+}
 
 send({ type: 'ready' });

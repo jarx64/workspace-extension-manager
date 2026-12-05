@@ -40,10 +40,51 @@ export interface EditorOpenRequest {
 	extensions: TemplateExtension[];
 }
 
+/** A workspace (folder or .code-workspace) that a template can be applied to. */
+export interface WorkspaceInfo {
+	/** Its folder name under workspaceStorage. */
+	storageId: string;
+	label: string;
+	/** Folder or .code-workspace file path. */
+	path: string;
+	kind: 'folder' | 'workspace';
+	/** ms since epoch. */
+	lastUsed: number;
+	isCurrent: boolean;
+}
+
+/**
+ * Why a managed workspace needs attention:
+ * - restartPending: applied in this session; VS Code reads it only after a full quit and restart
+ * - templateUpdated: the template was edited after it was applied
+ * - templateDeleted: the template no longer exists
+ * - changedOutside: extensions were enabled/disabled for the workspace since (e.g. in VS Code)
+ */
+export type ApplicationStatus = 'restartPending' | 'templateUpdated' | 'templateDeleted' | 'changedOutside';
+
+/** A template applied to a workspace that still exists. */
+export interface ApplicationInfo {
+	storageId: string;
+	templateId: string;
+	templateName: string;
+	appliedAt: string;
+	profileName: string;
+	statuses: ApplicationStatus[];
+}
+
+export interface WorkspacesData {
+	workspaces: WorkspaceInfo[];
+	applications: ApplicationInfo[];
+	/** Workspaces changed from this window since VS Code started; non-zero means a restart is needed. */
+	restartPending: number;
+	workspacesError?: string;
+}
+
 /** Messages from the extension host to the webview. */
 export type HostMessage =
-	| { type: 'init'; profileName: string; extensions: ExtensionInfo[]; templates: ExtensionTemplate[]; loadError?: string; storeError?: string }
+	| ({ type: 'init'; profileName: string; extensions: ExtensionInfo[]; templates: ExtensionTemplate[]; loadError?: string; storeError?: string } & WorkspacesData)
 	| { type: 'templates'; templates: ExtensionTemplate[]; storeError?: string }
+	| ({ type: 'workspaces' } & WorkspacesData)
 	| { type: 'openEditor'; request: EditorOpenRequest }
 	| { type: 'saved' }
 	| { type: 'saveFailed'; message: string }
@@ -56,4 +97,10 @@ export type WebviewMessage =
 	| { type: 'edit'; templateId: string }
 	| { type: 'delete'; templateId: string }
 	| { type: 'save'; templateId?: string; name: string; extensions: TemplateExtension[] }
-	| { type: 'confirmDiscard' };
+	| { type: 'confirmDiscard' }
+	| { type: 'applyToCurrent'; templateId: string }
+	| { type: 'applyToPicked'; templateId: string }
+	| { type: 'pickTemplateFor'; storageId: string }
+	| { type: 'reapply'; storageId: string }
+	| { type: 'removeApplication'; storageId: string }
+	| { type: 'quitVsCode' };
