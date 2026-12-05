@@ -1,6 +1,8 @@
 // The module 'vscode' contains the VS Code extensibility API
 // Import the module and reference it with the alias vscode in your code below
 import * as vscode from 'vscode';
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -32,9 +34,7 @@ export function activate(context: vscode.ExtensionContext) {
 		// The code you place here will be executed every time your command is executed
 		// Display a message box to the user
 		vscode.window.showInformationMessage('Hello World from Workspace Exxxxtension Manager!');
-		const workspace = loadWorkspaceSection(context);
-		const installed = await loadInstalledSection(context);
-		showStatePanel({ workspace, installed });
+		await showStatePanel(context);
 	});
 
 	context.subscriptions.push(disposable);
@@ -103,8 +103,9 @@ async function getDataFolderName(): Promise<string> {
 // ---------------------------------------------------------------------------
 
 // Per-workspace extension enablement, as stored by VS Code.
-const EXTENSION_STATE_KEYS = ['extensionsIdentifiers/disabled', 'extensionsIdentifiers/enabled'];
+const ENABLED_KEY = 'extensionsIdentifiers/enabled';
 const DISABLED_KEY = 'extensionsIdentifiers/disabled';
+const EXTENSION_STATE_KEYS = [DISABLED_KEY, ENABLED_KEY];
 
 interface StateRow {
 	key: string;
@@ -181,6 +182,7 @@ function loadWorkspaceSection(context: vscode.ExtensionContext): WorkspaceSectio
 
 interface InstalledExtension {
 	id: string;
+	uuid: string;
 	version: string;
 	enabled: boolean;
 }
@@ -232,7 +234,7 @@ async function loadInstalledSection(context: vscode.ExtensionContext): Promise<I
 			}
 			const uuid = typeof entry.identifier?.uuid === 'string' ? entry.identifier.uuid : '';
 			const isDisabled = disabledIds.has(id.toLowerCase()) || (uuid !== '' && disabledUuids.has(uuid));
-			byId.set(id.toLowerCase(), { id, version: String(entry.version ?? ''), enabled: !isDisabled });
+			byId.set(id.toLowerCase(), { id, uuid, version: String(entry.version ?? ''), enabled: !isDisabled });
 		}
 
 		const extensions = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -242,6 +244,142 @@ async function loadInstalledSection(context: vscode.ExtensionContext): Promise<I
 		console.error('Failed to load installed extensions:', err);
 		return { kind: 'error', extensionsJsonPath, globalDbPath, message: errorMessage(err) };
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Writing data
+// ---------------------------------------------------------------------------
+
+// The state Sync writes for one installed extension.
+interface DesiredState {
+	id: string;
+	uuid: string;
+	enabled: boolean;
+}
+
+// Same rule as VS Code's areSameExtensions(): equal UUIDs, or IDs equal ignoring case.
+function isSameExtension(entry: unknown, ext: { id: string; uuid: string }): boolean {
+	const e = (entry ?? {}) as { id?: unknown; uuid?: unknown };
+	if (ext.uuid && typeof e.uuid === 'string' && e.uuid === ext.uuid) {
+		return true;
+	}
+	return typeof e.id === 'string' && e.id.toLowerCase() === ext.id.toLowerCase();
+}
+
+// Parses a stored identifier list strictly. Entries are kept as the raw objects so the
+// ones we don't touch are written back exactly as they were.
+function parseIdentifierList(key: string, value: string | undefined): unknown[] {
+	if (value === undefined) {
+		return [];
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(value);
+	} catch {
+		throw new Error(`${key} is not valid JSON; refusing to overwrite it`);
+	}
+	if (!Array.isArray(parsed)) {
+		throw new Error(`${key} is not a JSON array; refusing to overwrite it`);
+	}
+	return parsed;
+}
+
+// Writes a list the way VS Code's extension enablement StorageManager does:
+// compact JSON text of [{ id, uuid }], and the key is removed when the list is empty.
+function writeIdentifierList(db: DatabaseSync, key: string, list: unknown[]): void {
+	if (list.length === 0) {
+		db.prepare('DELETE FROM ItemTable WHERE key = ?').run(key);
+	} else {
+		db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)').run(key, JSON.stringify(list));
+	}
+}
+
+// Writes the full state to this workspace's state.vscdb: every installed extension goes into
+// extensionsIdentifiers/enabled or extensionsIdentifiers/disabled (never both), in table order.
+// Entries for extensions that are not installed are kept in whichever list they were in.
+function writeWorkspaceEnablement(dbPath: string, extensions: DesiredState[]): void {
+	if (!fs.existsSync(dbPath)) {
+		throw new Error(`${dbPath} does not exist`);
+	}
+	const db = new DatabaseSync(dbPath);
+	try {
+		// VS Code has this file open too; wait for its write lock instead of failing at once.
+		db.exec('PRAGMA busy_timeout = 5000');
+		db.exec('BEGIN IMMEDIATE');
+		try {
+			const read = (key: string) => {
+				const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
+				if (!row) {
+					return undefined;
+				}
+				return row.value instanceof Uint8Array ? Buffer.from(row.value).toString('utf8') : String(row.value);
+			};
+			// Parsed even though they are rebuilt, so a malformed value aborts instead of being lost.
+			const oldEnabled = parseIdentifierList(ENABLED_KEY, read(ENABLED_KEY));
+			const oldDisabled = parseIdentifierList(DISABLED_KEY, read(DISABLED_KEY));
+			const notInstalled = (entry: unknown) => !extensions.some(ext => isSameExtension(entry, ext));
+
+			const enabled: unknown[] = [];
+			const disabled: unknown[] = [];
+			for (const ext of extensions) {
+				// VS Code stores lower-case IDs; a missing UUID is left out, as JSON.stringify does there.
+				const entry = ext.uuid ? { id: ext.id.toLowerCase(), uuid: ext.uuid } : { id: ext.id.toLowerCase() };
+				(ext.enabled ? enabled : disabled).push(entry);
+			}
+			enabled.push(...oldEnabled.filter(notInstalled));
+			disabled.push(...oldDisabled.filter(notInstalled));
+
+			writeIdentifierList(db, ENABLED_KEY, enabled);
+			writeIdentifierList(db, DISABLED_KEY, disabled);
+			db.exec('COMMIT');
+		} catch (err) {
+			db.exec('ROLLBACK');
+			throw err;
+		}
+	} finally {
+		db.close();
+	}
+}
+
+// Handles the webview's Sync. Every installed extension gets its global status, flipped if the
+// user clicked its Enable/Disable button, and the whole state is written. IDs and UUIDs come
+// from extensions.json, not from the webview.
+async function syncWorkspaceEnablement(context: vscode.ExtensionContext, requested: unknown): Promise<Notice> {
+	const workspace = loadWorkspaceSection(context);
+	if (workspace.kind !== 'rows') {
+		return { kind: 'error', text: 'Sync failed: this workspace\'s state.vscdb could not be read.' };
+	}
+	const installed = await loadInstalledSection(context);
+	if (installed.kind !== 'ok') {
+		return { kind: 'error', text: `Sync failed: ${installed.message}` };
+	}
+	const actions = new Map<string, 'enable' | 'disable'>();
+	for (const item of Array.isArray(requested) ? requested : []) {
+		const { id, action } = (item ?? {}) as { id?: unknown; action?: unknown };
+		if (typeof id === 'string' && (action === 'enable' || action === 'disable')) {
+			actions.set(id.toLowerCase(), action);
+		}
+	}
+	const desired: DesiredState[] = installed.extensions.map(ext => {
+		const action = actions.get(ext.id.toLowerCase());
+		return { id: ext.id, uuid: ext.uuid, enabled: action ? action === 'enable' : ext.enabled };
+	});
+	if (desired.length === 0) {
+		return { kind: 'error', text: 'Nothing to sync: no installed extensions found.' };
+	}
+	try {
+		writeWorkspaceEnablement(workspace.dbPath, desired);
+	} catch (err) {
+		console.error(`Failed to write ${workspace.dbPath}:`, err);
+		return { kind: 'error', text: `Sync failed: ${errorMessage(err)}` };
+	}
+	const enabledCount = desired.filter(d => d.enabled).length;
+	const summary = `Synced all ${desired.length} extensions to this workspace (${actions.size} changed by you): ${enabledCount} enabled, ${desired.length - enabledCount} disabled.`;
+	console.log(summary);
+	return {
+		kind: 'info',
+		text: `${summary} VS Code keeps this database in memory while running, so quit VS Code completely and start it again for the change to take effect.`,
+	};
 }
 
 async function exists(uri: vscode.Uri): Promise<boolean> {
@@ -266,26 +404,50 @@ function errorMessage(err: unknown): string {
 // Panel
 // ---------------------------------------------------------------------------
 
+interface Notice {
+	kind: 'info' | 'error';
+	text: string;
+}
+
 interface PanelContent {
 	workspace: WorkspaceSection;
 	installed: InstalledSection;
+	notice?: Notice;
 }
 
-function showStatePanel(content: PanelContent) {
+async function showStatePanel(context: vscode.ExtensionContext, notice?: Notice) {
 	if (statePanel) {
 		statePanel.reveal(vscode.ViewColumn.Active);
 	} else {
-		statePanel = vscode.window.createWebviewPanel(
+		const panel = vscode.window.createWebviewPanel(
 			'workspaceExtensionManager.state',
 			'Workspace Extension State',
 			vscode.ViewColumn.Active,
-			{ enableScripts: false },
+			{ enableScripts: true },
 		);
-		statePanel.onDidDispose(() => {
+		statePanel = panel;
+		panel.onDidDispose(() => {
 			statePanel = undefined;
-		});
+		}, undefined, context.subscriptions);
+		panel.webview.onDidReceiveMessage(async (message: { type?: unknown; changes?: unknown }) => {
+			if (message?.type !== 'sync') {
+				return;
+			}
+			const result = await syncWorkspaceEnablement(context, message.changes);
+			if (result.kind === 'error') {
+				vscode.window.showErrorMessage(result.text);
+			} else {
+				vscode.window.showInformationMessage(result.text);
+			}
+			// Re-read everything so the tables show what is now in the database.
+			await showStatePanel(context, result);
+		}, undefined, context.subscriptions);
 	}
-	statePanel.webview.html = renderStateHtml(statePanel.webview, content);
+	const workspace = loadWorkspaceSection(context);
+	const installed = await loadInstalledSection(context);
+	if (statePanel) {
+		statePanel.webview.html = renderStateHtml(statePanel.webview, { workspace, installed, notice });
+	}
 }
 
 // One table per key, in this order.
@@ -326,7 +488,7 @@ function renderWorkspaceSection(section: WorkspaceSection): string {
 ${tables}`;
 }
 
-function renderInstalledSection(section: InstalledSection): string {
+function renderInstalledSection(section: InstalledSection, canSync: boolean): string {
 	const paths = [
 		section.extensionsJsonPath && `<p class="path">Installed: ${escapeHtml(section.extensionsJsonPath)}</p>`,
 		section.globalDbPath && `<p class="path">Disabled list: ${escapeHtml(section.globalDbPath)} <code>${escapeHtml(DISABLED_KEY)}</code></p>`,
@@ -345,23 +507,89 @@ ${paths}`;
 		return `${heading}
 <p class="note">No installed extensions found.</p>`;
 	}
+	const syncBar = `<div class="sync-bar">
+<button id="sync" data-available="${canSync}" ${canSync ? '' : 'disabled'}>Sync</button>
+<span id="pending-summary" class="note">${canSync
+		? 'No pending changes.'
+		: 'Sync is unavailable: no workspace is open or its state.vscdb could not be read.'}</span>
+</div>
+${canSync ? '<p class="note">Sync writes every extension below into this workspace\'s enabled or disabled list, replacing the current lists.</p>' : ''}`;
 	return `${heading}
+${syncBar}
 <table>
-<thead><tr><th>#</th><th>Status</th><th>Extension ID</th><th>Version</th></tr></thead>
+<thead><tr><th>#</th><th>Status</th><th>Extension ID</th><th>Version</th><th>Action</th></tr></thead>
 <tbody>
 ${section.extensions.map((e, i) => `<tr><td class="num">${i + 1}</td><td>${e.enabled
 		? '<span class="badge on">✓ Enabled Globally</span>'
-		: '<span class="badge off">✕ Disabled Globally</span>'}</td><td>${escapeHtml(e.id)}</td><td class="mono">${escapeHtml(e.version)}</td></tr>`).join('\n')}
+		: '<span class="badge off">✕ Disabled Globally</span>'}</td><td>${escapeHtml(e.id)}</td><td class="mono">${escapeHtml(e.version)}</td><td class="action"><button class="toggle" data-id="${escapeHtml(e.id)}" data-global="${e.enabled ? 'enabled' : 'disabled'}" ${canSync ? '' : 'disabled'}>${e.enabled ? 'Disable' : 'Enable'}</button><span class="pending"></span></td></tr>`).join('\n')}
 </tbody>
 </table>`;
 }
 
+// Runs in the webview. Clicks only record pending changes; nothing is written until Sync.
+const WEBVIEW_SCRIPT = `
+(function () {
+	const vscode = acquireVsCodeApi();
+	const pending = new Map(); // extension id -> 'enable' | 'disable'
+	const syncButton = document.getElementById('sync');
+	const summary = document.getElementById('pending-summary');
+	if (!syncButton) {
+		return;
+	}
+	const canSync = syncButton.dataset.available === 'true';
+
+	function renderRow(button) {
+		const action = pending.get(button.dataset.id);
+		const enabledNow = action ? action === 'enable' : button.dataset.global === 'enabled';
+		button.textContent = enabledNow ? 'Disable' : 'Enable';
+		const row = button.closest('tr');
+		row.classList.toggle('changed', Boolean(action));
+		row.querySelector('.pending').textContent = action === 'enable'
+			? 'Will be enabled for this workspace'
+			: action === 'disable' ? 'Will be disabled for this workspace' : '';
+	}
+
+	function renderSummary() {
+		if (!canSync) {
+			return;
+		}
+		summary.textContent = pending.size === 0
+			? 'No pending changes.'
+			: pending.size + ' pending change' + (pending.size === 1 ? '' : 's') + '.';
+	}
+
+	for (const button of document.querySelectorAll('button.toggle')) {
+		button.addEventListener('click', () => {
+			const id = button.dataset.id;
+			if (pending.has(id)) {
+				pending.delete(id); // clicking again undoes the change
+			} else {
+				pending.set(id, button.dataset.global === 'enabled' ? 'disable' : 'enable');
+			}
+			renderRow(button);
+			renderSummary();
+		});
+	}
+
+	syncButton.addEventListener('click', () => {
+		syncButton.disabled = true;
+		summary.textContent = 'Syncing…';
+		vscode.postMessage({ type: 'sync', changes: [...pending].map(([id, action]) => ({ id, action })) });
+	});
+})();
+`;
+
 function renderStateHtml(webview: vscode.Webview, content: PanelContent): string {
+	const nonce = crypto.randomBytes(16).toString('base64');
+	const canSync = content.workspace.kind === 'rows';
+	const notice = content.notice
+		? `<p class="notice ${content.notice.kind}">${escapeHtml(content.notice.text)}</p>`
+		: '';
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Workspace Extension State</title>
 <style>
@@ -385,16 +613,32 @@ function renderStateHtml(webview: vscode.Webview, content: PanelContent): string
 	.badge { white-space: nowrap; font-weight: 600; }
 	.badge.on { color: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); }
 	.badge.off { color: var(--vscode-errorForeground); }
+	button { font-family: inherit; font-size: inherit; padding: 3px 12px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px; cursor: pointer;
+		color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+	button:hover:not(:disabled) { background: var(--vscode-button-secondaryHoverBackground); }
+	button:disabled { opacity: 0.5; cursor: default; }
+	#sync { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+	#sync:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
+	.sync-bar { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+	td.action { white-space: nowrap; word-break: normal; }
+	td.action button { min-width: 72px; }
+	.pending { margin-left: 8px; color: var(--vscode-editorWarning-foreground); }
+	tr.changed { background: var(--vscode-diffEditor-insertedLineBackground, var(--vscode-list-inactiveSelectionBackground)); }
+	.notice { padding: 8px 12px; border-left: 3px solid; }
+	.notice.info { border-color: var(--vscode-notificationsInfoIcon-foreground); background: var(--vscode-textBlockQuote-background); }
+	.notice.error { border-color: var(--vscode-errorForeground); color: var(--vscode-errorForeground); background: var(--vscode-inputValidation-errorBackground); }
 </style>
 </head>
 <body>
 <h1>Workspace Extension State</h1>
+${notice}
 <section>
 ${renderWorkspaceSection(content.workspace)}
 </section>
 <section>
-${renderInstalledSection(content.installed)}
+${renderInstalledSection(content.installed, canSync)}
 </section>
+<script nonce="${nonce}">${WEBVIEW_SCRIPT}</script>
 </body>
 </html>`;
 }
