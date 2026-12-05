@@ -350,8 +350,8 @@ ${paths}`;
 <thead><tr><th>#</th><th>Status</th><th>Extension ID</th><th>Version</th></tr></thead>
 <tbody>
 ${section.extensions.map((e, i) => `<tr><td class="num">${i + 1}</td><td>${e.enabled
-		? '<span class="badge on">✓ Enabled</span>'
-		: '<span class="badge off">✕ Disabled</span>'}</td><td>${escapeHtml(e.id)}</td><td class="mono">${escapeHtml(e.version)}</td></tr>`).join('\n')}
+		? '<span class="badge on">✓ Enabled Globally</span>'
+		: '<span class="badge off">✕ Disabled Globally</span>'}</td><td>${escapeHtml(e.id)}</td><td class="mono">${escapeHtml(e.version)}</td></tr>`).join('\n')}
 </tbody>
 </table>`;
 }
