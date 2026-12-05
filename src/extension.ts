@@ -183,28 +183,154 @@ function loadWorkspaceSection(context: vscode.ExtensionContext): WorkspaceSectio
 interface InstalledExtension {
 	id: string;
 	uuid: string;
+	displayName: string;
+	icon?: vscode.Uri;
+	// Listed in extensions.json but its folder / package.json is gone (VS Code shows such entries as invalid).
+	manifestMissing?: boolean;
 	version: string;
 	enabled: boolean;
 }
 
 type InstalledSection =
-	| { kind: 'error'; extensionsJsonPath?: string; globalDbPath?: string; message: string }
-	| { kind: 'ok'; extensionsJsonPath: string; globalDbPath: string; extensions: InstalledExtension[] };
+	| { kind: 'error'; profileName?: string; extensionsJsonPath?: string; globalDbPath?: string; message: string }
+	| { kind: 'ok'; profileName: string; extensionsJsonPath: string; globalDbPath: string; extensions: InstalledExtension[]; resourceRoots: vscode.Uri[] };
 
-// All installed extensions from <extensionsDir>/extensions.json, marked enabled/disabled
-// by the global (all workspaces) disabled list in User/globalStorage/state.vscdb.
+// The folder an extensions.json entry is installed in: relativeLocation is relative to the
+// extensions folder; location is a serialized URI ({ scheme, path, ... }).
+function extensionFolder(entry: { relativeLocation?: unknown; location?: unknown }, extensionsDir: vscode.Uri): vscode.Uri | undefined {
+	if (typeof entry.relativeLocation === 'string' && entry.relativeLocation) {
+		return vscode.Uri.joinPath(extensionsDir, entry.relativeLocation);
+	}
+	const location = entry.location as { scheme?: unknown; path?: unknown } | string | undefined;
+	if (typeof location === 'string') {
+		try {
+			return vscode.Uri.parse(location, true);
+		} catch {
+			return undefined;
+		}
+	}
+	if (location && typeof location.path === 'string') {
+		return vscode.Uri.from({ scheme: typeof location.scheme === 'string' ? location.scheme : 'file', path: location.path });
+	}
+	return undefined;
+}
+
+interface ManifestInfo {
+	displayName: string;
+	icon?: vscode.Uri;
+}
+
+// displayName and icon from the extension's own package.json. A displayName like "%extension.title%"
+// is a placeholder resolved from package.nls.<language>.json, falling back to package.nls.json.
+async function readManifestInfo(folder: vscode.Uri): Promise<ManifestInfo | undefined> {
+	let manifest: { displayName?: unknown; name?: unknown; icon?: unknown };
+	try {
+		manifest = ((await readJson(vscode.Uri.joinPath(folder, 'package.json'))) ?? {}) as typeof manifest;
+	} catch {
+		return undefined;
+	}
+	let displayName = typeof manifest.displayName === 'string' ? manifest.displayName.trim() : '';
+	const placeholder = /^%(.+)%$/.exec(displayName);
+	if (placeholder) {
+		displayName = (await readNlsString(folder, placeholder[1])) ?? '';
+	}
+	if (!displayName && typeof manifest.name === 'string') {
+		displayName = manifest.name;
+	}
+	const icon = typeof manifest.icon === 'string' && manifest.icon ? vscode.Uri.joinPath(folder, manifest.icon) : undefined;
+	return { displayName, icon: icon && (await exists(icon)) ? icon : undefined };
+}
+
+async function readNlsString(folder: vscode.Uri, key: string): Promise<string | undefined> {
+	const language = vscode.env.language.toLowerCase();
+	const files = language && language !== 'en' ? [`package.nls.${language}.json`, 'package.nls.json'] : ['package.nls.json'];
+	for (const file of files) {
+		try {
+			const value = ((await readJson(vscode.Uri.joinPath(folder, file))) as Record<string, unknown> | undefined)?.[key];
+			// Either "text" or { "message": "text", "comment": [...] }.
+			if (typeof value === 'string') {
+				return value;
+			}
+			const message = (value as { message?: unknown } | undefined)?.message;
+			if (typeof message === 'string') {
+				return message;
+			}
+		} catch {
+			// missing or unreadable file: try the next one
+		}
+	}
+	return undefined;
+}
+
+interface ProfileExtensions {
+	profileName: string;
+	extensionsJson: vscode.Uri;
+	isDefaultList: boolean;
+}
+
+// The extensions.json of the profile this window uses. There is no API for the current
+// profile, so it is derived from context.globalStorageUri (= <profile>/globalStorage/<extension>):
+//   Default profile:       <User>/globalStorage/...         -> <extensionsDir>/extensions.json
+//   Other profile <id>:    <User>/profiles/<id>/globalStorage/... -> <User>/profiles/<id>/extensions.json,
+//                          unless the profile uses the Default profile's extensions.
+// The profile list (names, "use Default" flags) is the userDataProfiles key of
+// <User>/globalStorage/storage.json.
+// Limitation: a profile that shares the Default profile's UI state also shares its globalStorageUri,
+// so it cannot be told apart from Default and gets the Default profile's list.
+async function resolveProfileExtensions(context: vscode.ExtensionContext, extensionsDir: vscode.Uri): Promise<ProfileExtensions> {
+	const defaultList: ProfileExtensions = {
+		profileName: 'Default',
+		extensionsJson: vscode.Uri.joinPath(extensionsDir, 'extensions.json'),
+		isDefaultList: true,
+	};
+	const profileHome = vscode.Uri.joinPath(context.globalStorageUri, '..', '..');
+	const profilesHome = vscode.Uri.joinPath(profileHome, '..');
+	if (path.posix.basename(profilesHome.path) !== 'profiles') {
+		return defaultList;
+	}
+
+	const profileId = path.posix.basename(profileHome.path);
+	let stored: { name?: unknown; useDefaultFlags?: { extensions?: unknown } } | undefined;
+	try {
+		const state = (await readJson(vscode.Uri.joinPath(profilesHome, '..', 'globalStorage', 'storage.json'))) as { userDataProfiles?: unknown };
+		const profiles = Array.isArray(state?.userDataProfiles) ? state.userDataProfiles : [];
+		stored = profiles.find(p => {
+			// location is stored relative to <User>/profiles (normally just the id), or as a URI.
+			const location = (p ?? {}).location;
+			const locationPath = typeof location === 'string' ? location : typeof location?.path === 'string' ? location.path : '';
+			return path.posix.basename(locationPath) === profileId;
+		});
+	} catch (err) {
+		console.error('Failed to read the profile list from storage.json:', err);
+	}
+	const name = typeof stored?.name === 'string' ? stored.name : profileId;
+
+	if (stored?.useDefaultFlags?.extensions === true) {
+		return { ...defaultList, profileName: `${name} (uses the Default profile's extensions)` };
+	}
+	return { profileName: name, extensionsJson: vscode.Uri.joinPath(profileHome, 'extensions.json'), isDefaultList: false };
+}
+
+// All extensions installed in the current profile (its extensions.json), marked enabled/disabled
+// by the profile's global (all workspaces) disabled list in <profile>/globalStorage/state.vscdb.
 async function loadInstalledSection(context: vscode.ExtensionContext): Promise<InstalledSection> {
+	let profileName: string | undefined;
 	let extensionsJsonPath: string | undefined;
 	let globalDbPath: string | undefined;
 	try {
 		const extensionsDir = await findExtensionsDir(context);
-		const extensionsJson = vscode.Uri.joinPath(extensionsDir, 'extensions.json');
-		extensionsJsonPath = extensionsJson.fsPath;
+		const profile = await resolveProfileExtensions(context, extensionsDir);
+		profileName = profile.profileName;
+		extensionsJsonPath = profile.extensionsJson.fsPath;
 		globalDbPath = getGlobalStateDbPath(context);
+		console.log(`Profile: ${profileName}`);
 		console.log(`Extensions manifest: ${extensionsJsonPath}`);
 		console.log(`Global state DB: ${globalDbPath}`);
 
-		const manifest = await readJson(extensionsJson);
+		// A profile that has never had an extension installed has no extensions.json yet.
+		const manifest = !profile.isDefaultList && !(await exists(profile.extensionsJson))
+			? []
+			: await readJson(profile.extensionsJson);
 		if (!Array.isArray(manifest)) {
 			throw new Error('extensions.json is not a JSON array');
 		}
@@ -216,17 +342,20 @@ async function loadInstalledSection(context: vscode.ExtensionContext): Promise<I
 			obsolete = ((await readJson(obsoleteUri)) ?? {}) as Record<string, unknown>;
 		}
 
-		const disabledRow = readStateDb(globalDbPath, [DISABLED_KEY])[0];
+		// A new profile may not have its state.vscdb yet, which means nothing is disabled.
+		const disabledRow = fs.existsSync(globalDbPath) ? readStateDb(globalDbPath, [DISABLED_KEY])[0] : undefined;
 		const disabled = disabledRow ? parseEntries(disabledRow.value) : [];
 		const disabledIds = new Set(disabled.map(e => e.id.toLowerCase()));
 		const disabledUuids = new Set(disabled.map(e => e.uuid).filter(Boolean));
 
 		const byId = new Map<string, InstalledExtension>();
+		const folders = new Map<string, vscode.Uri>();
 		for (const item of manifest) {
 			const entry = (item ?? {}) as {
 				identifier?: { id?: unknown; uuid?: unknown };
 				version?: unknown;
 				relativeLocation?: unknown;
+				location?: unknown;
 			};
 			const id = typeof entry.identifier?.id === 'string' ? entry.identifier.id : '';
 			if (!id || (typeof entry.relativeLocation === 'string' && obsolete[entry.relativeLocation])) {
@@ -234,15 +363,36 @@ async function loadInstalledSection(context: vscode.ExtensionContext): Promise<I
 			}
 			const uuid = typeof entry.identifier?.uuid === 'string' ? entry.identifier.uuid : '';
 			const isDisabled = disabledIds.has(id.toLowerCase()) || (uuid !== '' && disabledUuids.has(uuid));
-			byId.set(id.toLowerCase(), { id, uuid, version: String(entry.version ?? ''), enabled: !isDisabled });
+			byId.set(id.toLowerCase(), { id, uuid, displayName: id, version: String(entry.version ?? ''), enabled: !isDisabled });
+			const folder = extensionFolder(entry, extensionsDir);
+			if (folder) {
+				folders.set(id.toLowerCase(), folder);
+			} else {
+				folders.delete(id.toLowerCase());
+			}
 		}
 
-		const extensions = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+		// Name and icon from each extension's package.json, read in parallel.
+		await Promise.all([...byId].map(async ([key, ext]) => {
+			const folder = folders.get(key);
+			const info = folder ? await readManifestInfo(folder) : undefined;
+			if (info) {
+				ext.displayName = info.displayName || ext.id;
+				ext.icon = info.icon;
+			} else {
+				ext.manifestMissing = true;
+			}
+		}));
+		// The webview may only load icons from these folders.
+		const resourceRoots = [...byId].filter(([, ext]) => ext.icon).map(([key]) => folders.get(key)!);
+
+		const extensions = [...byId.values()].sort((a, b) =>
+			a.displayName.localeCompare(b.displayName, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id));
 		console.log(`Installed extensions: ${extensions.length} (${extensions.filter(e => !e.enabled).length} disabled globally)`);
-		return { kind: 'ok', extensionsJsonPath, globalDbPath, extensions };
+		return { kind: 'ok', profileName, extensionsJsonPath, globalDbPath, extensions, resourceRoots };
 	} catch (err) {
 		console.error('Failed to load installed extensions:', err);
-		return { kind: 'error', extensionsJsonPath, globalDbPath, message: errorMessage(err) };
+		return { kind: 'error', profileName, extensionsJsonPath, globalDbPath, message: errorMessage(err) };
 	}
 }
 
@@ -378,7 +528,7 @@ async function syncWorkspaceEnablement(context: vscode.ExtensionContext, request
 	console.log(summary);
 	return {
 		kind: 'info',
-		text: `${summary} VS Code keeps this database in memory while running, so quit VS Code completely and start it again for the change to take effect.`,
+		text: `${summary} VS Code keeps this workspace's state in memory until it quits, so quit VS Code (all windows) and start it again for the change to take effect.`,
 	};
 }
 
@@ -393,7 +543,8 @@ async function exists(uri: vscode.Uri): Promise<boolean> {
 
 async function readJson(uri: vscode.Uri): Promise<unknown> {
 	const bytes = await vscode.workspace.fs.readFile(uri);
-	return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+	// Some extensions ship package.json / package.nls.json with a byte order mark.
+	return JSON.parse(new TextDecoder('utf-8').decode(bytes).replace(/^﻿/, ''));
 }
 
 function errorMessage(err: unknown): string {
@@ -437,7 +588,14 @@ async function showStatePanel(context: vscode.ExtensionContext, notice?: Notice)
 			if (result.kind === 'error') {
 				vscode.window.showErrorMessage(result.text);
 			} else {
-				vscode.window.showInformationMessage(result.text);
+				// Not awaited: the panel refreshes now, VS Code quits only if the user asks.
+				// A window reload is not enough: the main process caches workspace storage until the app quits.
+				const quit = 'Quit VS Code';
+				vscode.window.showInformationMessage(result.text, quit).then(choice => {
+					if (choice === quit) {
+						vscode.commands.executeCommand('workbench.action.quit');
+					}
+				});
 			}
 			// Re-read everything so the tables show what is now in the database.
 			await showStatePanel(context, result);
@@ -446,6 +604,11 @@ async function showStatePanel(context: vscode.ExtensionContext, notice?: Notice)
 	const workspace = loadWorkspaceSection(context);
 	const installed = await loadInstalledSection(context);
 	if (statePanel) {
+		// Icons are loaded from the extensions' own folders, so those must be allowed.
+		statePanel.webview.options = {
+			enableScripts: true,
+			localResourceRoots: installed.kind === 'ok' ? installed.resourceRoots : [],
+		};
 		statePanel.webview.html = renderStateHtml(statePanel.webview, { workspace, installed, notice });
 	}
 }
@@ -488,8 +651,18 @@ function renderWorkspaceSection(section: WorkspaceSection): string {
 ${tables}`;
 }
 
-function renderInstalledSection(section: InstalledSection, canSync: boolean): string {
+function renderExtensionCell(webview: vscode.Webview, ext: InstalledExtension): string {
+	const icon = ext.icon
+		? `<img class="ext-icon" src="${escapeHtml(webview.asWebviewUri(ext.icon).toString())}" alt="">`
+		: `<span class="ext-icon placeholder" aria-hidden="true">${escapeHtml((ext.displayName.trim()[0] ?? '?').toUpperCase())}</span>`;
+	return `<div class="ext">${icon}<div class="ext-text"><div class="ext-name">${escapeHtml(ext.displayName)}</div><div class="ext-id">${escapeHtml(ext.id)}</div>${ext.manifestMissing
+		? '<div class="ext-missing">Files not found: listed in extensions.json, but its folder or package.json is missing</div>'
+		: ''}</div></div>`;
+}
+
+function renderInstalledSection(webview: vscode.Webview, section: InstalledSection, canSync: boolean): string {
 	const paths = [
+		section.profileName && `<p class="path">Profile: ${escapeHtml(section.profileName)}</p>`,
 		section.extensionsJsonPath && `<p class="path">Installed: ${escapeHtml(section.extensionsJsonPath)}</p>`,
 		section.globalDbPath && `<p class="path">Disabled list: ${escapeHtml(section.globalDbPath)} <code>${escapeHtml(DISABLED_KEY)}</code></p>`,
 	].filter(Boolean).join('\n');
@@ -517,11 +690,11 @@ ${canSync ? '<p class="note">Sync writes every extension below into this workspa
 	return `${heading}
 ${syncBar}
 <table>
-<thead><tr><th>#</th><th>Status</th><th>Extension ID</th><th>Version</th><th>Action</th></tr></thead>
+<thead><tr><th>#</th><th>Status</th><th>Extension</th><th>Version</th><th>Action</th></tr></thead>
 <tbody>
 ${section.extensions.map((e, i) => `<tr><td class="num">${i + 1}</td><td>${e.enabled
 		? '<span class="badge on">✓ Enabled Globally</span>'
-		: '<span class="badge off">✕ Disabled Globally</span>'}</td><td>${escapeHtml(e.id)}</td><td class="mono">${escapeHtml(e.version)}</td><td class="action"><button class="toggle" data-id="${escapeHtml(e.id)}" data-global="${e.enabled ? 'enabled' : 'disabled'}" ${canSync ? '' : 'disabled'}>${e.enabled ? 'Disable' : 'Enable'}</button><span class="pending"></span></td></tr>`).join('\n')}
+		: '<span class="badge off">✕ Disabled Globally</span>'}</td><td>${renderExtensionCell(webview, e)}</td><td class="mono">${escapeHtml(e.version)}</td><td class="action"><button class="toggle" data-id="${escapeHtml(e.id)}" data-global="${e.enabled ? 'enabled' : 'disabled'}" ${canSync ? '' : 'disabled'}>${e.enabled ? 'Disable' : 'Enable'}</button><span class="pending"></span></td></tr>`).join('\n')}
 </tbody>
 </table>`;
 }
@@ -589,7 +762,7 @@ function renderStateHtml(webview: vscode.Webview, content: PanelContent): string
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Workspace Extension State</title>
 <style>
@@ -620,6 +793,15 @@ function renderStateHtml(webview: vscode.Webview, content: PanelContent): string
 	#sync { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
 	#sync:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
 	.sync-bar { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+	td { vertical-align: middle; }
+	.ext { display: flex; align-items: center; gap: 10px; min-width: 0; }
+	.ext-icon { width: 32px; height: 32px; flex: none; object-fit: contain; border-radius: 4px; }
+	.ext-icon.placeholder { display: inline-flex; align-items: center; justify-content: center; font-weight: 600; font-size: 1.1em;
+		color: var(--vscode-badge-foreground); background: var(--vscode-badge-background); }
+	.ext-text { min-width: 0; }
+	.ext-name { font-weight: 600; word-break: normal; overflow-wrap: anywhere; }
+	.ext-id { font-family: var(--vscode-editor-font-family); font-size: 0.9em; color: var(--vscode-descriptionForeground); }
+	.ext-missing { font-size: 0.9em; color: var(--vscode-editorWarning-foreground); }
 	td.action { white-space: nowrap; word-break: normal; }
 	td.action button { min-width: 72px; }
 	.pending { margin-left: 8px; color: var(--vscode-editorWarning-foreground); }
@@ -636,7 +818,7 @@ ${notice}
 ${renderWorkspaceSection(content.workspace)}
 </section>
 <section>
-${renderInstalledSection(content.installed, canSync)}
+${renderInstalledSection(webview, content.installed, canSync)}
 </section>
 <script nonce="${nonce}">${WEBVIEW_SCRIPT}</script>
 </body>
