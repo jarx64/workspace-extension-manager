@@ -17,8 +17,14 @@
   "contributes": {
     "commands": [
       {
-        "command": "workspace-extension-manager.helloWorld",
-        "title": "Hello World"
+        "command": "workspace-extension-manager.manageTemplates",
+        "title": "Manage Extension Templates",
+        "category": "Workspace Extension Manager"
+      },
+      {
+        "command": "workspace-extension-manager.showWorkspaceState",
+        "title": "Show Workspace Extension State",
+        "category": "Workspace Extension Manager"
       }
     ]
   },
@@ -28,11 +34,12 @@
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "watch:tsc-webview": "tsc --noEmit --watch --project src/webview/tsconfig.json",
     "package": "pnpm run check-types && pnpm run lint && node esbuild.js --production",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
     "pretest": "pnpm run compile-tests && pnpm run compile && pnpm run lint",
-    "check-types": "tsc --noEmit",
+    "check-types": "tsc --noEmit && tsc --noEmit -p src/webview",
     "lint": "eslint src",
     "test": "vscode-test"
   },

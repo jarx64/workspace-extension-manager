@@ -1,0 +1,21 @@
+// Type checking for code that runs inside webviews (browser DOM, no Node or 'vscode' module).
+// Bundled by esbuild.js; this config is only used by `tsc --noEmit -p src/webview`.
+{
+    "compilerOptions": {
+        "module": "ES2022",
+        "moduleResolution": "Bundler",
+        "target": "ES2022",
+        "lib": [
+            "ES2022",
+            "DOM",
+            "DOM.Iterable"
+        ],
+        "types": [],
+        "strict": true,
+        "noEmit": true
+    },
+    "include": [
+        "./**/*.ts",
+        "../shared/**/*.ts"
+    ]
+}
